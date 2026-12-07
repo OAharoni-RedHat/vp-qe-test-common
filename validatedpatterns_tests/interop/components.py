@@ -54,6 +54,50 @@ def is_project_empty(openshift_dyn_client: DynamicClient, project: str) -> bool:
     return False
 
 
+def _owner_attr(owner, key, default=None):
+    if isinstance(owner, dict):
+        return owner.get(key, default)
+    return getattr(owner, key, default)
+
+
+def _job_succeeded(
+    openshift_dyn_client: DynamicClient, namespace: str, job_name: str
+) -> bool:
+    """Return True if the Job has at least one successful completion."""
+    try:
+        job_api = openshift_dyn_client.resources.get(api_version="batch/v1", kind="Job")
+        job = job_api.get(name=job_name, namespace=namespace)
+    except Exception:
+        return False
+
+    status = job.status or {}
+    if (status.get("succeeded") or 0) >= 1:
+        return True
+
+    for condition in status.get("conditions") or []:
+        if condition.get("type") == "Complete" and condition.get("status") == "True":
+            return True
+    return False
+
+
+def _owned_by_succeeded_job(openshift_dyn_client: DynamicClient, pod) -> bool:
+    """
+    Ignore failed attempt pods for Jobs that eventually succeeded.
+
+    Job backoff leaves Error pods around after a later retry Completes; those
+    are not a steady-state failure.
+    """
+    owners = pod.instance.metadata.ownerReferences or []
+    namespace = pod.instance.metadata.namespace
+    for owner in owners:
+        if _owner_attr(owner, "kind") != "Job":
+            continue
+        job_name = _owner_attr(owner, "name")
+        if job_name and _job_succeeded(openshift_dyn_client, namespace, job_name):
+            return True
+    return False
+
+
 def assert_pod_status(
     openshift_dyn_client: DynamicClient, projects: list[str], skip_check: list[str] = []
 ):
@@ -70,6 +114,9 @@ def assert_pod_status(
 
         for pod in pods:
             if any(name in pod.instance.metadata.name for name in skip_check):
+                continue
+            # Job retries leave prior Error pods after a successful completion.
+            if _owned_by_succeeded_job(openshift_dyn_client, pod):
                 continue
             # Check if any of the containers are waiting (incl. CrashLoopBackOff, ImagePullBackOff) or completed with errored
             if any(
